@@ -1,0 +1,82 @@
+name: Claude review and preview
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'claude/issue-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      id-token: write
+    outputs:
+      approved: ${{ fromJSON(steps.review.outputs.structured_output).approved }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: review
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_bots: claude
+          prompt: |
+            Review PR #${{ github.event.pull_request.number }} with `gh pr diff`.
+            Check that it solves the linked issue and look for bugs, security problems,
+            missing tests and unexpected changes (especially .github/ or Dockerfile).
+            Set approved=true only if it is safe to run and ready for the customer to test.
+          claude_args: |
+            --max-turns 20
+            --allowedTools "Read,Glob,Grep,Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh issue view:*)"
+            --json-schema '{"type":"object","properties":{"approved":{"type":"boolean"},"summary":{"type":"string"}},"required":["approved","summary"]}'
+      - name: Post review result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.review.outputs.structured_output }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "$RESULT" | jq -r '"Claude review: \(if .approved then "passed" else "needs work" end)\n\n\(.summary)"' |
+            gh pr comment "$PR" --repo "$REPO" --body-file -
+
+  preview:
+    needs: review
+    if: needs.review.outputs.approved == 'true'
+    runs-on: [self-hosted, preview]
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Start preview
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          docker build -t preview-$PR .
+          docker rm -f preview-$PR 2>/dev/null || true
+          docker run -d --name preview-$PR -p $((8000 + PR)):3000 preview-$PR
+      - name: Ask the customer to test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.head_ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          HOST: ${{ vars.PREVIEW_HOST }}
+        run: |
+          gh issue comment "${BRANCH#claude/issue-}" --repo "$REPO" --body "A test version is ready: http://$HOST:$((8000 + PR))
+          Please try it. If it works, reply with exactly: **working fine**
+          <!-- preview-sha:$SHA -->"

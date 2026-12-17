@@ -1,0 +1,57 @@
+name: Merge on customer approval
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  merge:
+    # No AI here: a fixed rule decides the merge.
+    if: >
+      !github.event.issue.pull_request &&
+      (github.event.comment.user.login == github.event.issue.user.login ||
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.merge.outputs.pr }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Merge if approved
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          BODY: ${{ github.event.comment.body }}
+          WHEN: ${{ github.event.comment.created_at }}
+        run: |
+          text=$(printf '%s' "$BODY" | tr '[:upper:]' '[:lower:]' | tr -d '\r' | sed 's/[[:space:].!]*$//')
+          case "$text" in
+            "working fine"|"it is working fine"|"/approve") ;;
+            *) echo "Not an approval"; exit 0 ;;
+          esac
+
+          pr=$(gh pr list --repo "$REPO" --head "claude/issue-$ISSUE" --json number,isCrossRepository \
+                 --jq 'map(select(.isCrossRepository | not))[0].number // empty')
+          [ -n "$pr" ] || { echo "No open PR"; exit 0; }
+
+          # The commit the customer was asked to test, posted before this comment
+          sha=$(gh api --paginate "repos/$REPO/issues/$ISSUE/comments" \
+                  --jq ".[] | select(.user.login==\"github-actions[bot]\" and .created_at < \"$WHEN\") | .body" |
+                grep -o 'preview-sha:[0-9a-f]\{40\}' | tail -1 | cut -d: -f2)
+          [ -n "$sha" ] || { echo "No preview was posted"; exit 0; }
+
+          # Fails if the PR changed after that preview
+          gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --match-head-commit "$sha"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+  cleanup:
+    needs: merge
+    if: needs.merge.outputs.pr != ''
+    runs-on: [self-hosted, preview]
+    steps:
+      - env:
+          PR: ${{ needs.merge.outputs.pr }}
+        run: docker rm -f preview-$PR 2>/dev/null || true

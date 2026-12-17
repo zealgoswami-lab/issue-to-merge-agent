@@ -1,0 +1,13 @@
+name: Remove preview
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  cleanup:
+    if: startsWith(github.head_ref, 'claude/issue-')
+    runs-on: [self-hosted, preview]
+    steps:
+      - env:
+          PR: ${{ github.event.pull_request.number }}
+        run: docker rm -f preview-$PR 2>/dev/null || true
